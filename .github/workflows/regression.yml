@@ -1,0 +1,22 @@
+name: Regressionstests
+on:
+  push:
+    branches:
+      - development/v2.0
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  storage-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: JavaScript und Speicherregressionen prüfen
+        run: node tests/storage.test.cjs
