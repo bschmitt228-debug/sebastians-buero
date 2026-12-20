@@ -1,0 +1,17 @@
+{
+  "name": "sebastians-buero",
+  "version": "2.0.1",
+  "private": true,
+  "description": "Lokale Einzeldatei-App; Entwicklungstests ohne Produktivdaten",
+  "scripts": {
+    "test": "npm run test:storage && npm run test:browser",
+    "test:storage": "node tests/storage.test.cjs && node --test tests/app.test.cjs",
+    "test:browser": "node tests/browser.test.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

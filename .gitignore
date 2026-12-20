@@ -1,0 +1,7 @@
+node_modules/
+test-results/
+playwright-report/
+*.log
+# Locally exported user data must never be committed.
+Sebastians-Buero-Sicherung-*.json
+Sebastians-Buero-Originaldaten-*.json

@@ -13,37 +13,92 @@ const KEY='projektzentrale.v1';
 /* STORAGE_CORE_BEGIN */
 function createStorageCore(storage){
   const keys=['projektzentrale.v1','buero'], journal='sebastians-buero.transaction.v1', archive='sebastians-buero.recovery.v1';
-  const snapshot=()=>Object.fromEntries(keys.map(k=>[k,storage.getItem(k)]));
+  const record=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+  const validSnapshot=value=>record(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k)&&(value[k]===null||typeof value[k]==='string'));
+  const copy=value=>Object.fromEntries(keys.map(k=>[k,value[k]]));
+  const snapshot=()=>{const value=Object.fromEntries(keys.map(k=>[k,storage.getItem(k)]));if(!validSnapshot(value))throw Error('Originaldaten konnten nicht vollständig gelesen werden.');return value};
   const equal=(a,b)=>keys.every(k=>a[k]===b[k]);
-  const put=(k,v)=>v===null?storage.removeItem(k):storage.setItem(k,v);
   const pending=()=>storage.getItem(journal);
+  const put=(k,v)=>{if(v===null)storage.removeItem(k);else storage.setItem(k,v);if(storage.getItem(k)!==v)throw Error('Gespeicherte Daten konnten nicht bestätigt werden.');};
+  function unchanged(raw,current){
+    if(pending()!==raw||!equal(snapshot(),current))throw Error('Daten oder Wiederherstellungsjournal wurden zwischenzeitlich geändert. Originaldaten sichern.');
+  }
+  function clearJournal(raw,current){
+    unchanged(raw,current);storage.removeItem(journal);
+    if(pending()!==null)throw Error('Wiederherstellungsjournal konnte nicht abgeschlossen werden.');
+  }
   function recover(){
     const raw=pending();if(raw===null)return false;
-    const j=JSON.parse(raw);
-    if(!j||j.version!==1||!j.before||!keys.every(k=>Object.hasOwn(j.before,k)&&(j.before[k]===null||typeof j.before[k]==='string')))throw Error('Wiederherstellungsjournal ungültig. Originaldaten sichern.');
-    for(const k of keys)if(storage.getItem(k)!==j.before[k])put(k,j.before[k]);
-    storage.removeItem(journal);return true;
+    let j;try{j=JSON.parse(raw)}catch{throw Error('Wiederherstellungsjournal ungültig. Originaldaten sichern.');}
+    if(!record(j)||!validSnapshot(j.before))throw Error('Wiederherstellungsjournal ungültig. Originaldaten sichern.');
+    const current=snapshot();
+    // Old journals lack the intended new values. Never guess which bytes are safe to replace.
+    if(j.version===1){
+      if(!equal(current,j.before))throw Error('Älteres Wiederherstellungsjournal nicht eindeutig. Originaldaten und Journal bleiben erhalten.');
+      clearJournal(raw,current);return true;
+    }
+    if(j.version!==2||!['prepared','committed'].includes(j.phase)||!validSnapshot(j.after)||!Array.isArray(j.changed)||!j.changed.length||new Set(j.changed).size!==j.changed.length||!j.changed.every(k=>keys.includes(k))||!keys.every(k=>j.changed.includes(k)===(j.before[k]!==j.after[k])))throw Error('Wiederherstellungsjournal ungültig. Originaldaten sichern.');
+    if(j.phase==='committed'){
+      if(!equal(current,j.after))throw Error('Abgeschlossene Speicherung stimmt nicht mit den Originaldaten überein. Journal bleibt erhalten.');
+      clearJournal(raw,current);return true;
+    }
+    if(!keys.every(k=>current[k]===j.before[k]||current[k]===j.after[k]))throw Error('Originaldaten weichen vom Wiederherstellungsjournal ab. Keine automatische Überschreibung.');
+    // Validate the entire snapshot before the first rollback write, then guard every step.
+    for(const k of j.changed){
+      unchanged(raw,current);
+      if(current[k]!==j.before[k]){put(k,j.before[k]);current[k]=j.before[k];}
+    }
+    clearJournal(raw,current);return true;
   }
   function check(expected){
+    if(!validSnapshot(expected))throw Error('Unvollständiger Vergleichsstand. Keine Überschreibung.');
     if(pending()!==null)throw Error('Offene Speichertransaktion. Seite neu laden und Originaldaten sichern.');
     if(!equal(snapshot(),expected))throw Error('Daten wurden in einem anderen Tab geändert. Seite neu laden; die Eingabe wurde nicht gespeichert.');
   }
   function preserve(expected,reason){
     check(expected);
-    const raw=storage.getItem(archive), rows=raw===null?[]:JSON.parse(raw);
-    if(!Array.isArray(rows))throw Error('Originaldatenarchiv nicht lesbar. Keine Überschreibung.');
-    rows.push({date:new Date().toISOString(),reason,original:expected});
-    storage.setItem(archive,JSON.stringify(rows));
+    if(typeof reason!=='string'||!reason.trim())throw Error('Grund für Originaldatensicherung fehlt.');
+    const raw=storage.getItem(archive);let rows;
+    try{rows=raw===null?[]:JSON.parse(raw)}catch{throw Error('Originaldatenarchiv nicht lesbar. Keine Überschreibung.');}
+    if(!Array.isArray(rows)||!rows.every(row=>record(row)&&typeof row.date==='string'&&typeof row.reason==='string'&&validSnapshot(row.original)))throw Error('Originaldatenarchiv nicht lesbar. Keine Überschreibung.');
+    rows.push({date:new Date().toISOString(),reason,original:copy(expected)});
+    check(expected);
+    if(storage.getItem(archive)!==raw)throw Error('Originaldatenarchiv zwischenzeitlich geändert. Keine Überschreibung.');
+    put(archive,JSON.stringify(rows));
   }
   function commit(expected,changes){
     check(expected);
+    if(!record(changes)||!Object.keys(changes).every(k=>keys.includes(k)&&(changes[k]===null||typeof changes[k]==='string')))throw Error('Ungültiger Speicherauftrag. Keine Überschreibung.');
     const changed=keys.filter(k=>Object.hasOwn(changes,k)&&changes[k]!==expected[k]);
-    if(changed.length===0)return snapshot();
-    if(changed.length===1){const k=changed[0];put(k,changes[k]);return snapshot();}
-    storage.setItem(journal,JSON.stringify({version:1,before:expected}));
-    try{for(const k of changed)put(k,changes[k]);storage.removeItem(journal);}
-    catch(err){try{recover()}catch{throw Error('Speicherung unterbrochen; Journal erhalten. Seite neu laden und Originaldaten sichern.')}throw Error('Speicherung fehlgeschlagen; bisheriger Datenstand wiederhergestellt.');}
-    return snapshot();
+    const before=copy(expected), after={...before,...changes};
+    if(changed.length===0)return after;
+    const entry={version:2,phase:'prepared',before,after,changed};
+    const prepared=JSON.stringify(entry), committed=JSON.stringify({...entry,phase:'committed'});
+    // The full journal must be readable before either original key is changed.
+    put(journal,prepared);
+    try{
+      const current=copy(before);
+      for(const k of changed){unchanged(prepared,current);put(k,after[k]);current[k]=after[k];}
+      unchanged(prepared,after);
+      put(journal,committed);
+    }catch(err){
+      try{
+        const raw=pending();
+        // A persisted commit marker is the commit point, even when its first read failed.
+        if(raw===committed){
+          if(!equal(snapshot(),after))throw Error('Abgeschlossene Speicherung stimmt nicht mit den Originaldaten überein.');
+          try{clearJournal(committed,after)}catch{}
+          return after;
+        }
+        if(raw!==prepared)throw Error('Wiederherstellungsjournal wurde verändert.');
+        recover();
+      }catch{throw Error('Speicherung unterbrochen; Journal erhalten. Seite neu laden und Originaldaten sichern.');}
+      throw Error('Speicherung fehlgeschlagen; bisheriger Datenstand wiederhergestellt.');
+    }
+    // Cleanup failure cannot turn a durable commit into an apparent failed save.
+    // The retained committed journal blocks further writes until startup recovery.
+    try{clearJournal(committed,after)}catch{}
+    return after;
   }
   function emergency(){return {format:'sebastians-buero.raw-recovery.v1',original:snapshot(),journal:pending(),archive:storage.getItem(archive)}}
   return {snapshot,check,commit,recover,preserve,emergency,pending};
@@ -68,7 +123,34 @@ function validDate(v){if(v==='')return true;if(!/^\d{4}-\d{2}-\d{2}$/.test(v))re
 const common={title:'',notes:''};
 const defaults={projects:{...common,owner:'',status:'Geplant',priority:'Normal',due:'',progress:0},tasks:{...common,project:'',owner:'',status:'Offen',priority:'Normal',due:''},events:{...common,project:'',date:'',time:'',location:'',status:'Geplant'},budgets:{...common,project:'',category:'Sonstiges',planned:0,actual:0},docs:{...common,project:'',category:'Sonstiges',url:'',date:''}};
 const budgetCats=['Personal','Material','Dienstleistungen','Reise','Sonstiges'];const docCats=['Angebot','Vertrag','Rechnung','Protokoll','Planung','Sonstiges'];
-function validate(raw){if(!raw||raw.version!==1||!kinds.every(k=>Array.isArray(raw[k])))throw Error('Ungültiges Sicherungsformat.');const clean=blank();const ids=new Set();for(const k of kinds){for(const x of raw[k]){if(!x||typeof x.id!=='string'||!x.id||ids.has(x.id)||typeof x.title!=='string'||!x.title.trim())throw Error('Ungültiger oder doppelter Datensatz.');ids.add(x.id);const r={id:x.id};for(const [f,d] of Object.entries(defaults[k])){const v=x[f]??d;if(typeof v!==typeof d)throw Error('Ungültiges Feld: '+f);if(typeof v==='number'&&(!Number.isFinite(v)||v<0||v>1e12))throw Error('Ungültiger Zahlenwert.');r[f]=v;}if(r.progress>100)throw Error('Fortschritt außerhalb 0–100 %.');if(r.status&&!statuses[k]?.includes(r.status))throw Error('Unbekannter Status.');if(r.priority&&!priorities.includes(r.priority))throw Error('Unbekannte Priorität.');if(('due'in r&&!validDate(r.due))||('date'in r&&!validDate(r.date))||(k==='events'&&!r.date))throw Error('Ungültiges Datum.');if(r.time&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(r.time))throw Error('Ungültige Uhrzeit.');if(r.url&&!safeUrl(r.url))throw Error('Nur HTTP(S)-Dokumentenlinks sind erlaubt.');if(k==='budgets'&&!budgetCats.includes(r.category)||k==='docs'&&!docCats.includes(r.category))throw Error('Unbekannte Kategorie.');clean[k].push(r)}}for(const k of kinds.slice(1))for(const r of clean[k])if(r.project&&!clean.projects.some(p=>p.id===r.project))throw Error('Unbekannte Projektzuordnung.');return clean}
+function validate(raw){
+  if(!raw||raw.version!==1||!kinds.every(k=>Array.isArray(raw[k])))throw Error('Ungültiges Sicherungsformat.');
+  // Keep additional JSON fields from compatible older exports when editing known fields.
+  const clean={...raw,...blank()},ids=new Set();
+  for(const k of kinds){
+    for(const x of raw[k]){
+      if(!x||typeof x.id!=='string'||!x.id||ids.has(x.id)||typeof x.title!=='string'||!x.title.trim())throw Error('Ungültiger oder doppelter Datensatz.');
+      ids.add(x.id);
+      const r={...x,id:x.id};
+      for(const [f,d] of Object.entries(defaults[k])){
+        const v=x[f]??d;
+        if(typeof v!==typeof d)throw Error('Ungültiges Feld: '+f);
+        if(typeof v==='number'&&(!Number.isFinite(v)||v<0||v>1e12))throw Error('Ungültiger Zahlenwert.');
+        r[f]=v;
+      }
+      if(k==='projects'&&r.progress>100)throw Error('Fortschritt außerhalb 0–100 %.');
+      if(Object.hasOwn(defaults[k],'status')&&r.status&&!statuses[k].includes(r.status))throw Error('Unbekannter Status.');
+      if(Object.hasOwn(defaults[k],'priority')&&r.priority&&!priorities.includes(r.priority))throw Error('Unbekannte Priorität.');
+      if((Object.hasOwn(defaults[k],'due')&&!validDate(r.due))||(Object.hasOwn(defaults[k],'date')&&!validDate(r.date))||(k==='events'&&!r.date))throw Error('Ungültiges Datum.');
+      if(k==='events'&&r.time&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(r.time))throw Error('Ungültige Uhrzeit.');
+      if(k==='docs'&&r.url&&!safeUrl(r.url))throw Error('Nur HTTP(S)-Dokumentenlinks sind erlaubt.');
+      if(k==='budgets'&&!budgetCats.includes(r.category)||k==='docs'&&!docCats.includes(r.category))throw Error('Unbekannte Kategorie.');
+      clean[k].push(r);
+    }
+  }
+  for(const k of kinds.slice(1))for(const r of clean[k])if(r.project&&!clean.projects.some(p=>p.id===r.project))throw Error('Unbekannte Projektzuordnung.');
+  return clean;
+}
 let store, baseline, writeReady=false, writeBusy=false;
 const LOCK='sebastians-buero.storage.v1';
 function save(force=false){
@@ -97,17 +179,35 @@ function showStorageWarning(message){
 }
 async function withWrite(fn){
   if(writeBusy){notify('Ein Speichervorgang läuft bereits.');return}
-  if(!writeReady){alert('Schreiben nicht verfügbar. Verwende einen aktuellen Browser über HTTPS. Originaldaten bleiben unverändert.');return}
+  if(!writeReady){alert('Schreiben derzeit gesperrt. '+(storageError||'Verwende einen aktuellen Browser über HTTPS.'));return}
   writeBusy=true;
   try{await navigator.locks.request(LOCK,{ifAvailable:true},lock=>{
     if(!lock)throw Error('Ein anderer Tab speichert gerade. Bitte erneut versuchen.');
     store.check(baseline);
     const previous={state:structuredClone(state),legacy:structuredClone(legacy),baseline,loadError,legacyError};
     try{fn()}catch(err){
-      state=previous.state;legacy=previous.legacy;baseline=previous.baseline;loadError=previous.loadError;legacyError=previous.legacyError;
-      throw err;
+      if(baseline===previous.baseline){
+        state=previous.state;legacy=previous.legacy;loadError=previous.loadError;legacyError=previous.legacyError;
+        throw err;
+      }
+      throw Error('Daten wurden gespeichert, aber die Ansicht konnte nicht aktualisiert werden. Bitte neu laden. '+err.message);
     }
-  })}catch(err){showStorageWarning(err.message||'Speichern fehlgeschlagen.');alert(storageError);}finally{writeBusy=false;}
+    if(baseline!==previous.baseline){
+      let cleanupPending;
+      try{cleanupPending=store.pending()!==null}catch{cleanupPending=true}
+      if(cleanupPending){
+        writeReady=false;
+        showStorageWarning('Daten wurden gespeichert. Vor der nächsten Änderung bitte neu laden, damit der Speichervorgang sicher abgeschlossen werden kann.');
+      }else{
+        storageError='';
+        if(!loadError&&!legacyError)$('storageNotice')?.remove();
+      }
+    }
+  })}catch(err){
+    showStorageWarning(err.message||'Speichern fehlgeschlagen.');
+    if($('editor').open)$('formError').textContent=storageError;
+    alert(storageError);
+  }finally{writeBusy=false;}
 }
 async function start(){
   try{
@@ -130,7 +230,23 @@ function officeGo(a=''){legacyArea=a;legacyEdit=-1;go('office')}
 function office(){const warning=legacyError?`<div class="alert" role="alert">${esc(legacyError)}</div>`:'';if(!legacyArea)return warning+`<div class="cards">${card('Offene Büro-Einträge',legacy.filter(x=>!x.done).length)}${card('Betriebsbereiche',areas.length)}</div><section class="panel"><h2>Hauptmenü</h2><div class="quick" style="margin-top:12px">${areas.map(a=>button(a,'office-area',a)).join('')}</div></section>`;
 const a=legacyArea,editingRow=legacy[legacyEdit];return warning+`<section class="panel" style="margin-bottom:14px">${button('← Betriebsbereiche','office-area')}<h2 style="margin-top:12px">${esc(a)}</h2>${a.startsWith('E-Mail')?'<p><a href="https://login.one.com/mail" target="_blank" rel="noopener noreferrer">One.com Webmail öffnen</a></p><p class="muted">Kein direkter Mailabruf und keine automatische Auswertung.</p>':''}${a==='Kontakte'?'<p class="muted">Kein Zugriff auf dein Geräteadressbuch.</p>':''}<form id="officeForm"><label for="legacyText">Eintrag</label><textarea id="legacyText" required>${esc(editingRow?.text||'')}</textarea><label for="legacyDue">Termin (optional)</label><input id="legacyDue" type="date" value="${esc(editingRow?.due||'')}"><div class="quick" style="margin-top:10px"><button type="submit" class="primary">${editingRow?'Änderung speichern':'Speichern'}</button>${editingRow?button('Abbrechen','office-area',a):''}</div></form></section><div class="toolbar"><input id="officeSearch" type="search" aria-label="Büro-Einträge suchen" placeholder="Einträge suchen …"></div><div class="items" id="officeItems">${officeRows('')}</div>`}
 function officeRows(q){const a=legacyArea;const rows=legacy.map((x,i)=>[x,i]).filter(([x])=>(a==='Aufgaben'?(!x.done||x.area===a):x.area===a)&&[x.text,x.area,x.due].join(' ').toLocaleLowerCase('de').includes(q.toLocaleLowerCase('de')));return rows.length?rows.map(([x,i])=>`<article class="item"><div class="item-body"><div class="meta">${esc(x.area)} · ${x.done?'Quittiert':'Offen'} · ${esc(x.due||'Ohne Termin')}</div><p style="white-space:pre-wrap">${esc(x.text)}</p></div><div class="actions">${button(x.done?'Wieder öffnen':'Quittieren','office-toggle','',i)}${button('Bearbeiten','office-edit','',i)}${button('Löschen','office-delete','',i,'danger')}</div></article>`).join(''):empty('Keine Einträge','Hier erscheinen die erfassten Büro-Einträge.')}
-function wireOffice(){if(!$('officeForm'))return;$('officeSearch').oninput=e=>{$('officeItems').innerHTML=officeRows(e.target.value)};$('officeForm').onsubmit=e=>{e.preventDefault();withWrite(()=>{if(legacyError){alert(legacyError);return}const text=e.target.querySelector('#legacyText').value.trim();if(!text)return;const due=e.target.querySelector('#legacyDue').value;if(legacyEdit>=0){legacy[legacyEdit]={...legacy[legacyEdit],text,due}}else legacy.push({area:legacyArea==='Schnellerfassung'?'Aufgaben':legacyArea,text,due,done:false});const ok=saveLegacy();officeGo(legacyArea==='Schnellerfassung'?'Aufgaben':legacyArea);notify(ok?'Büro-Eintrag gespeichert.':'Nur in dieser Sitzung gespeichert.')})}}
+function wireOffice(){
+  if(!$('officeForm'))return;
+  $('officeSearch').oninput=e=>{$('officeItems').innerHTML=officeRows(e.target.value)};
+  $('officeForm').onsubmit=e=>{
+    e.preventDefault();
+    const text=e.target.querySelector('#legacyText').value.trim(),due=e.target.querySelector('#legacyDue').value;
+    const editIndex=legacyEdit,area=legacyArea;
+    if(!text)return;
+    withWrite(()=>{
+      if(legacyError)throw Error(legacyError);
+      if(editIndex>=0)legacy[editIndex]={...legacy[editIndex],text,due};
+      else legacy.push({area:area==='Schnellerfassung'?'Aufgaben':area,text,due,done:false});
+      saveLegacy();
+      officeGo(area==='Schnellerfassung'?'Aufgaben':area);notify('Büro-Eintrag gespeichert.');
+    });
+  };
+}
 function notify(t){$('toast').textContent=t;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,3300)}
 function go(p){if(!pages.some(x=>x[0]===p))return;page=p;search='';filter='';render();window.scrollTo(0,0);const nav=$('nav').querySelector('[aria-current=page]');nav?.scrollIntoView({block:'nearest',inline:'nearest'});}
 function projectName(id){return state.projects.find(p=>p.id===id)?.title||'Ohne Projekt'}
@@ -149,18 +265,83 @@ function toolbar(k){let vals=k==='priorities'?priorities.slice().reverse():statu
 function matches(r,k){return (!filter||[r.status,r.category,r.priority].includes(filter))&&(!search||[r.title,r.notes,r.owner,r.location,r.category,r.priority,r.status,projectName(r.project)].join(' ').toLocaleLowerCase('de').includes(search.toLocaleLowerCase('de')))}
 function listContent(k){if(k==='priorities'){const rows=[...state.tasks.filter(r=>r.status!=='Erledigt').map(r=>[r,'tasks']),...state.projects.filter(r=>r.status!=='Abgeschlossen').map(r=>[r,'projects'])].filter(([r,t])=>matches(r,t)).sort(([a],[b])=>priorities.indexOf(b.priority)-priorities.indexOf(a.priority)||(a.due||'9999').localeCompare(b.due||'9999'));return rows.length?rows.map(([r,t])=>item(r,t)).join(''):empty('Keine passenden Prioritäten','Offene Aufgaben und Projekte werden hier nach Priorität sortiert.')}let rows=state[k].filter(r=>matches(r,k));if(k==='events')rows.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));if(k==='tasks')rows.sort((a,b)=>(a.status==='Erledigt')-(b.status==='Erledigt')||(a.due||'9999').localeCompare(b.due||'9999'));return rows.length?rows.map(r=>item(r,k)).join(''):empty(search||filter?'Keine passenden Einträge':'Noch keine Einträge',search||filter?'Ändere die Suche oder den Filter.':'Nutze die Schaltfläche oben, um zu starten.')}
 function budgetSummary(){const b=total();return `<div class="cards">${card('Planbudget',money(b.planned))}${card('Ist-Kosten',money(b.actual))}${card('Verbleibend',money(b.planned-b.actual))}${card('Auslastung',b.planned?Math.round(b.actual/b.planned*100)+' %':'–',b.actual>b.planned?'Budget überschritten':'Plan-Ist-Vergleich')}</div>${state.budgets.length?`<section class="panel" style="margin-bottom:15px"><h2>Budget nach Projekt</h2>${[...state.projects.map(p=>[p.id,p.title]),['','Ohne Projekt']].filter(([id])=>state.budgets.some(r=>r.project===id)).map(([id,name])=>budgetBar(name,state.budgets.filter(r=>r.project===id))).join('')}</section>`:''}`}
-function settings(){return `<div class="settings"><section class="panel"><h2>Datensicherung exportieren</h2><p>Alle Projekte, Aufgaben, Termine, Budgetposten, Dokumentverweise und bisherigen Büro-Einträge als gemeinsame JSON-Datei sichern. Die Datei enthält deine eingegebenen Daten im Klartext.</p>${button('Sicherung herunterladen','export','','','primary')} ${button('Originaldaten / Notfallarchiv exportieren','raw-export')}</section><section class="panel"><h2>Sicherung importieren</h2><p>Eine zuvor exportierte JSON-Datei wiederherstellen. Eine gemeinsame Sicherung ersetzt beide Datenbestände. Die Wiederherstellung ist durch ein Journal geschützt. Alte Büro- oder Projekt-Sicherungen ersetzen nur ihren jeweiligen Bestand. Der Import erfordert eine Bestätigung.</p>${button('Datei auswählen','import')}</section><section class="panel"><h2>Lokale Daten</h2><p>Die App speichert Daten im Browser, sofern dieser lokalen Speicher erlaubt. Es gibt keinen Server, keine Anmeldung, keine geräteübergreifende Synchronisierung und keine automatischen Benachrichtigungen. Dokumente werden als Verweise gespeichert, nicht als Dateien.</p><p>Beim Löschen von Browserdaten können Einträge verloren gehen. Erstelle regelmäßig Sicherungen.</p>${button('Nur Projektdaten zurücksetzen','reset','','','danger')}</section></div>`}
+function settings(){return `<div class="settings"><section class="panel"><h2>Datensicherung exportieren</h2><p>Alle Projekte, Aufgaben, Termine, Budgetposten, Dokumentverweise und bisherigen Büro-Einträge als gemeinsame JSON-Datei sichern. Die Datei enthält deine eingegebenen Daten im Klartext.</p>${button('Sicherung herunterladen','export','','','primary')} ${button('Originaldaten / Notfallarchiv exportieren','raw-export')}<p>Das Notfallarchiv bewahrt auch beschädigte Daten und frühere lokale Stände zur manuellen Rettung. Es ist keine normale Importsicherung.</p></section><section class="panel"><h2>Sicherung importieren</h2><p>Eine zuvor exportierte JSON-Datei wiederherstellen. Eine gemeinsame Sicherung ersetzt beide Datenbestände. Vor der bestätigten Wiederherstellung wird der vorhandene Stand lokal gesichert. Schlägt diese Sicherung fehl, werden keine Daten ersetzt. Alte Büro- oder Projekt-Sicherungen ersetzen nur ihren jeweiligen Bestand.</p>${button('Datei auswählen','import')}</section><section class="panel"><h2>Lokale Daten</h2><p>Die App speichert Daten im Browser, sofern dieser lokalen Speicher erlaubt. Es gibt keinen Server, keine Anmeldung, keine geräteübergreifende Synchronisierung und keine automatischen Benachrichtigungen. Dokumente werden als Verweise gespeichert, nicht als Dateien.</p><p>Beim Löschen von Browserdaten gehen auch lokale Wiederherstellungsstände verloren. Lade deshalb regelmäßig eine Sicherungsdatei herunter und bewahre sie geschützt auf.</p>${button('Nur Projektdaten zurücksetzen','reset','','','danger')}</section></div>`}
 function render(){const nav=$('nav');nav.innerHTML=pages.map(([p,i,t])=>`<button data-act="go" data-kind="${p}" ${p===page?'aria-current="page"':''}><span class="nav-icon" aria-hidden="true">${i}</span>${t}</button>`).join('');const title=pages.find(p=>p[0]===page)[2];$('main').innerHTML=`<header class="top"><div><div class="eyebrow">Arbeitsbereich · ${esc(dateFmt(today()))}</div><h1>${title}</h1><p class="subtitle">${descriptions[page]}</p></div>${kinds.includes(page)?button('+ '+singular[page],'add',page,'','primary'):page==='dashboard'?button('+ Projekt','add','projects','','primary'):''}</header>${storageError||loadError?`<div id="storageNotice" class="alert" role="alert">${esc(loadError||storageError)}</div>`:''}${page==='dashboard'?dashboard():page==='settings'?settings():page==='office'?office():`${page==='budgets'?budgetSummary():''}${toolbar(page)}<div class="items" id="items">${listContent(page)}</div>`}`;if(page==='office')wireOffice();if($('search')){$('search').addEventListener('input',e=>{search=e.target.value;$('items').innerHTML=listContent(page)});$('filter').addEventListener('change',e=>{filter=e.target.value;$('items').innerHTML=listContent(page)})}}
 function field(name,label,value,type='text',opts=[],wide=false,required=false){let control;if(type==='select'){control=`<select id="f-${name}" name="${name}">${opts.map(o=>{const [v,t]=Array.isArray(o)?o:[o,o];return `<option value="${esc(v)}" ${String(value)===String(v)?'selected':''}>${esc(t)}</option>`}).join('')}</select>`}else if(type==='textarea'){control=`<textarea id="f-${name}" name="${name}" maxlength="10000">${esc(value)}</textarea>`}else{control=`<input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" ${required?'required':''} ${type==='number'?`min="0" max="${name==='progress'?100:1e12}" step="${name==='progress'?1:0.01}"`:''} ${type==='text'?'maxlength="250"':''}>`}return `<div class="field ${wide?'wide':''}"><label for="f-${name}">${esc(label)}${required?' *':''}</label>${control}</div>`}
 function openEditor(k,id=''){if(!kinds.includes(k))return;const r=id?state[k].find(x=>x.id===id):defaults[k];if(!r)return;editing={k,id};$('dialogTitle').textContent=singular[k]+(id?' bearbeiten':' anlegen');let f=field('title','Bezeichnung',r.title,'text',[],true,true);if(k!=='projects')f+=field('project','Projekt',r.project,'select',[['','Ohne Projekt'],...state.projects.map(p=>[p.id,p.title])],true);if(k==='projects'||k==='tasks'){f+=field('owner',k==='projects'?'Verantwortlich':'Zuständig',r.owner);f+=field('due','Frist',r.due,'date');f+=field('status','Status',r.status,'select',statuses[k]);f+=field('priority','Priorität',r.priority,'select',priorities);if(k==='projects')f+=field('progress','Fortschritt (%)',r.progress,'number',[],true,true)}if(k==='events'){f+=field('date','Datum',r.date,'date',[],false,true)+field('time','Uhrzeit',r.time,'time')+field('location','Ort / Meeting',r.location,'text',[],true)+field('status','Status',r.status,'select',statuses[k],true)}if(k==='budgets'){f+=field('category','Kategorie',r.category,'select',budgetCats,true)+field('planned','Planbetrag (€)',r.planned,'number',[],false,true)+field('actual','Ist-Betrag (€)',r.actual,'number',[],false,true)}if(k==='docs'){f+=field('category','Kategorie',r.category,'select',docCats)+field('date','Dokumentdatum',r.date,'date')+field('url','Dokumentenlink (https://…)',r.url,'url',[],true)}f+=field('notes','Notizen',r.notes,'textarea',[],true);$('fields').innerHTML=f;$('formError').textContent='';$('editor').showModal();$('f-title').focus()}
 function closeEditor(){$('editor').close();editing=null}
 $('closeDialog').onclick=closeEditor;$('cancelDialog').onclick=closeEditor;$('editor').addEventListener('close',()=>editing=null);
-$('editForm').addEventListener('submit',e=>{e.preventDefault();withWrite(()=>{if(!editing)return;const {k,id}=editing;const fd=new FormData(e.target);const r={id:id||uid()};for(const [f,d] of Object.entries(defaults[k]))r[f]=typeof d==='number'?Number(fd.get(f)):String(fd.get(f)??'').trim();if(k==='projects'&&r.status==='Abgeschlossen')r.progress=100;const next=structuredClone(state);if(id)next[k]=next[k].map(x=>x.id===id?r:x);else next[k].push(r);try{state=validate(next)}catch(err){$('formError').textContent=err.message;return}const ok=save();closeEditor();render();notify(ok?'Eintrag gespeichert.':'Eintrag nur in dieser Sitzung gespeichert.')})});
-function downloadRaw(){try{downloadFile(store.emergency(),'Sebastians-Buero-Originaldaten-');}catch(err){alert('Originaldatenexport fehlgeschlagen: '+err.message)}}
-function download(){try{store.check(baseline);if(loadError||legacyError||store.pending()!==null)throw Error('Keine vollständige Sicherung möglich. Stattdessen werden Originaldaten exportiert.');downloadFile({format:'sebastians-buero.v2',projektzentrale:state,buero:legacy},'Sebastians-Buero-Sicherung-')}catch(err){alert(err.message);downloadRaw()}}
+$('editForm').addEventListener('submit',e=>{
+  e.preventDefault();
+  if(!editing)return;
+  const {k,id}=editing,fd=new FormData(e.target);
+  const values={};
+  for(const [f,d] of Object.entries(defaults[k]))values[f]=typeof d==='number'?Number(fd.get(f)):String(fd.get(f)??'').trim();
+  withWrite(()=>{
+    const r={...(id?state[k].find(x=>x.id===id):{}),...values,id:id||uid()};
+    if(k==='projects'&&r.status==='Abgeschlossen')r.progress=100;
+    const next=structuredClone(state);
+    if(id)next[k]=next[k].map(x=>x.id===id?r:x);else next[k].push(r);
+    try{state=validate(next)}catch(err){$('formError').textContent=err.message;return}
+    save();closeEditor();render();notify('Eintrag gespeichert.');
+  });
+});
+function readOriginals(){
+  if(!store)throw Error('Browserdaten können nicht gelesen werden.');
+  const first=store.emergency(),second=store.emergency();
+  if(JSON.stringify(first)!==JSON.stringify(second))throw Error('Daten werden gerade geändert. Sicherung bitte erneut versuchen.');
+  return first;
+}
+async function withRead(fn){
+  try{
+    if(navigator.locks?.request){
+      await navigator.locks.request(LOCK,{ifAvailable:true},lock=>{
+        if(!lock)throw Error('Ein anderer Tab speichert gerade. Sicherung bitte erneut versuchen.');
+        fn();
+      });
+    }else fn();
+  }catch(err){alert('Datensicherung fehlgeschlagen: '+err.message)}
+}
+function downloadRaw(){return withRead(()=>downloadFile(readOriginals(),'Sebastians-Buero-Originaldaten-'))}
+function download(){return withRead(()=>{
+  const raw=readOriginals();
+  let ps,bs;
+  try{
+    if(raw.journal!==null)throw Error('Eine Wiederherstellung ist noch offen.');
+    ps=raw.original[KEY]===null?blank():JSON.parse(raw.original[KEY]);
+    bs=raw.original.buero===null?[]:JSON.parse(raw.original.buero);
+    validate(ps);validateLegacy(bs);
+  }catch(err){
+    alert('Keine vollständige Sicherung möglich: '+err.message+' Stattdessen werden die unveränderten Originaldaten exportiert.');
+    downloadFile(raw,'Sebastians-Buero-Originaldaten-');return;
+  }
+  downloadFile({format:'sebastians-buero.v2',projektzentrale:ps,buero:bs},'Sebastians-Buero-Sicherung-');
+})}
 function downloadFile(payload,prefix){const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=prefix+today()+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)}
-$('importFile').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{if(f.size>20*1024*1024)throw Error('Die Sicherung ist zu groß (maximal 20 MB).');const raw=JSON.parse(await f.text());let ps=null,bs=null;if(raw?.format==='sebastians-buero.v2'){ps=validate(raw.projektzentrale);bs=validateLegacy(raw.buero)}else if(Array.isArray(raw))bs=validateLegacy(raw);else ps=validate(raw);withWrite(()=>{if(!confirm('Betroffene Datenbestände durch die Sicherung ersetzen?'))return;if((ps&&loadError)||(bs&&legacyError))store.preserve(baseline,'Import ersetzt nicht lesbare Originaldaten');const changes={};if(ps)changes[KEY]=JSON.stringify(ps);if(bs)changes.buero=JSON.stringify(bs);baseline=store.commit(baseline,changes);if(ps){state=ps;loadError=''}if(bs){legacy=bs;legacyError=''}storageError='';render();notify('Sicherung wiederhergestellt.')})}catch(err){alert('Import fehlgeschlagen: '+err.message)}});
+$('importFile').addEventListener('change',async e=>{
+  const f=e.target.files[0];e.target.value='';
+  if(!f)return;
+  try{
+    if(f.size>20*1024*1024)throw Error('Die Sicherung ist zu groß (maximal 20 MB).');
+    const raw=JSON.parse(await f.text());
+    let ps=null,bs=null;
+    if(raw?.format==='sebastians-buero.v2'){ps=validate(raw.projektzentrale);bs=validateLegacy(raw.buero)}
+    else if(Array.isArray(raw))bs=validateLegacy(raw);else ps=validate(raw);
+    await withWrite(()=>{
+      if(!confirm('Betroffene Datenbestände durch die Sicherung ersetzen? Der bisherige Stand wird zuvor lokal gesichert.'))return;
+      const changes={};
+      if(ps)changes[KEY]=JSON.stringify(ps);
+      if(bs)changes.buero=JSON.stringify(bs);
+      if(Object.keys(changes).some(k=>changes[k]!==baseline[k]))store.preserve(baseline,'Stand vor Wiederherstellung einer Sicherung');
+      baseline=store.commit(baseline,changes);
+      if(ps){state=ps;loadError=''}
+      if(bs){legacy=bs;legacyError=''}
+      storageError='';render();notify('Sicherung wiederhergestellt.');
+    });
+  }catch(err){alert('Import fehlgeschlagen: '+err.message)}
+});
 document.addEventListener('click',e=>{const b=e.target.closest('button[data-act]');if(!b)return;const {act}=b.dataset;if(['office-toggle','office-delete','done','delete','reset'].includes(act))withWrite(()=>handleAction(b));else handleAction(b)});
-function handleAction(b){const {act,kind:k,id}=b.dataset;if(act==='go'){if(k==='office')officeGo();else go(k)}if(act==='office-area')officeGo(k);if(['office-toggle','office-edit','office-delete'].includes(act)){if(legacyError){alert(legacyError);return}const i=Number(id);if(!legacy[i])return;if(act==='office-edit'){legacyEdit=i;render();return}if(act==='office-delete'){if(!confirm('Büro-Eintrag löschen?'))return;legacy.splice(i,1)}else legacy[i].done=!legacy[i].done;const ok=saveLegacy();officeGo(legacyArea);notify(ok?'Büro-Eintrag aktualisiert.':'Nur in dieser Sitzung gespeichert.');return}if(act==='add')openEditor(k);if(act==='edit')openEditor(k,id);if(act==='done'){const r=state.tasks.find(x=>x.id===id);if(r){r.status='Erledigt';const ok=save();render();notify(ok?'Aufgabe erledigt.':'Änderung nur in dieser Sitzung.')}}if(act==='delete'){const r=state[k]?.find(x=>x.id===id);if(!r)return;const linked=k==='projects'?kinds.slice(1).reduce((n,t)=>n+state[t].filter(x=>x.project===id).length,0):0;if(!confirm('„'+r.title+'“ löschen?'+(linked?' '+linked+' verknüpfte Einträge bleiben erhalten und werden dem Bereich „Ohne Projekt“ zugeordnet.':'')))return;state[k]=state[k].filter(x=>x.id!==id);if(k==='projects')for(const t of kinds.slice(1))for(const x of state[t])if(x.project===id)x.project='';const ok=save();render();notify(ok?'Eintrag gelöscht.':'Änderung nur in dieser Sitzung.')}if(act==='export')download();if(act==='raw-export')downloadRaw();if(act==='import')$('importFile').click();if(act==='reset'&&confirm('Alle Projektdaten unwiderruflich zurücksetzen? Büro-Einträge bleiben erhalten. Erstelle vorher eine Sicherung.')){if(loadError)store.preserve(baseline,'Zurücksetzen ersetzt nicht lesbare Originaldaten');state=blank();const ok=save(true);render();notify(ok?'Daten zurückgesetzt.':'Zurücksetzen konnte nicht dauerhaft gespeichert werden.')}}
+function handleAction(b){const {act,kind:k,id}=b.dataset;if(act==='go'){if(k==='office')officeGo();else go(k)}if(act==='office-area')officeGo(k);if(['office-toggle','office-edit','office-delete'].includes(act)){if(legacyError){alert(legacyError);return}const i=Number(id);if(!legacy[i])return;if(act==='office-edit'){legacyEdit=i;render();return}if(act==='office-delete'){if(!confirm('Büro-Eintrag löschen?'))return;legacy.splice(i,1)}else legacy[i].done=!legacy[i].done;saveLegacy();if(act==='office-delete'&&legacyEdit>=i){if(legacyEdit===i){legacyEdit=-1;const submit=$('officeForm')?.querySelector('button[type=submit]');if(submit)submit.textContent='Speichern';}else legacyEdit--;}if($('officeItems'))$('officeItems').innerHTML=officeRows($('officeSearch')?.value||'');else render();notify('Büro-Eintrag aktualisiert.');return}if(act==='add')openEditor(k);if(act==='edit')openEditor(k,id);if(act==='done'){const r=state.tasks.find(x=>x.id===id);if(r){r.status='Erledigt';const ok=save();render();notify(ok?'Aufgabe erledigt.':'Änderung nur in dieser Sitzung.')}}if(act==='delete'){const r=state[k]?.find(x=>x.id===id);if(!r)return;const linked=k==='projects'?kinds.slice(1).reduce((n,t)=>n+state[t].filter(x=>x.project===id).length,0):0;if(!confirm('„'+r.title+'“ löschen?'+(linked?' '+linked+' verknüpfte Einträge bleiben erhalten und werden dem Bereich „Ohne Projekt“ zugeordnet.':'')))return;state[k]=state[k].filter(x=>x.id!==id);if(k==='projects')for(const t of kinds.slice(1))for(const x of state[t])if(x.project===id)x.project='';const ok=save();render();notify(ok?'Eintrag gelöscht.':'Änderung nur in dieser Sitzung.')}if(act==='export')download();if(act==='raw-export')downloadRaw();if(act==='import')$('importFile').click();if(act==='reset'&&confirm('Alle Projektdaten zurücksetzen? Der bisherige Stand wird zuvor lokal gesichert. Büro-Einträge bleiben erhalten.')){if(JSON.stringify(blank())!==baseline[KEY])store.preserve(baseline,'Stand vor Zurücksetzen der Projektdaten');state=blank();save(true);render();notify('Projektdaten zurückgesetzt.')}}
 start();
 </script></body></html>
+
